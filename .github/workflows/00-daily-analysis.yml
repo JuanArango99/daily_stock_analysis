@@ -1,9 +1,9 @@
 name: 每日股票分析
 
 on:
-  # 定时触发 - 每周一至周五 美股收盘后 UTC 21:30 (美东时间 16:30 / 欧洲中部时间 22:30)
+  # 定时触发 - 每周一至周五 美股收盘后 UTC 21:43（避开 :00/:30 拥堵，美东时间 16:43 / 欧洲中部时间 22:43）
   schedule:
-    - cron: '30 21 * * 1-5'
+    - cron: '43 21 * * 1-5'
   
   # 手动触发
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
     # 添加超时限制，防止任务卡死
-    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
+    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '45') }}
     
     steps:
       - name: 随机延迟（避免固定时间访问）
@@ -331,6 +331,7 @@ jobs:
           SEARXNG_BASE_URLS: ${{ vars.SEARXNG_BASE_URLS || secrets.SEARXNG_BASE_URLS }}
           SEARXNG_PUBLIC_INSTANCES_ENABLED: ${{ vars.SEARXNG_PUBLIC_INSTANCES_ENABLED || secrets.SEARXNG_PUBLIC_INSTANCES_ENABLED }}
           SEARXNG_TIMEOUT_SECONDS: ${{ vars.SEARXNG_TIMEOUT_SECONDS || secrets.SEARXNG_TIMEOUT_SECONDS }}
+          YFINANCE_NEWS_ENABLED: ${{ vars.YFINANCE_NEWS_ENABLED || secrets.YFINANCE_NEWS_ENABLED || 'true' }}
           MX_APIKEY: ${{ secrets.MX_APIKEY }}
           MX_PRIORITY: ${{ vars.MX_PRIORITY || secrets.MX_PRIORITY }}
           
@@ -527,6 +528,14 @@ jobs:
               ;;
             *)
               echo "  SearXNG Public Instances: ✅ 已启用"
+              ;;
+          esac
+          case "${YFINANCE_NEWS_ENABLED,,}" in
+            0|false|no|off|"")
+              echo "  Yahoo Finance News: ⚪ 未启用"
+              ;;
+            *)
+              echo "  Yahoo Finance News: ✅ 已启用"
               ;;
           esac
           echo ""

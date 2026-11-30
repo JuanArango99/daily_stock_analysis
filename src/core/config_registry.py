@@ -1236,6 +1236,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "validation": {},
         "display_order": 53,
     },
+    "YFINANCE_NEWS_ENABLED": {
+        "title": "Yahoo Finance News Fallback",
+        "description": "Enable zero-key Yahoo Finance ticker and index news via yfinance as the lowest-priority search fallback. Default: false; set true to enable.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 54,
+    },
     "ENABLE_REALTIME_QUOTE": {
         "title": "Enable Realtime Quote",
         "description": "Enable realtime market quotes. Disable to only use historical close prices.",
@@ -4851,6 +4865,15 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         ],
         "docs": _DOC_FULL_GUIDE_SEARCH,
         "warning_codes": ["public_instance_stability"],
+    },
+    "YFINANCE_NEWS_ENABLED": {
+        "help_key": "settings.data_source.search_api_keys",
+        "examples": [
+            "YFINANCE_NEWS_ENABLED=false",
+            "YFINANCE_NEWS_ENABLED=true",
+        ],
+        "docs": _DOC_FULL_GUIDE_SEARCH,
+        "warning_codes": [],
     },
     "BIAS_THRESHOLD": {
         "help_key": "settings.data_source.BIAS_THRESHOLD",

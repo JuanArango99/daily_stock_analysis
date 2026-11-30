@@ -26,6 +26,7 @@ from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
+from src.core.trading_calendar import get_market_report_date
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
     LITELLM_BACKEND_ID,
@@ -359,13 +360,15 @@ class MarketAnalyzer:
             return f"{amount_raw / 1e8:.0f}"
         return f"{amount_raw:.0f}"
 
-    def _get_index_change_arrow(self, change_pct: float) -> str:
+    def _get_index_change_arrow(self, change_pct: float, code: Optional[str] = None) -> str:
         if change_pct == 0:
             return "⚪"
+        is_inverse_volatility = str(code or "").strip().upper() in {"VIX", "^VIX"}
+        effective_change = -change_pct if is_inverse_volatility else change_pct
         color_scheme = getattr(getattr(self, "config", None), "market_review_color_scheme", "green_up")
         if color_scheme == "red_up":
-            return "🔴" if change_pct > 0 else "🟢"
-        return "🟢" if change_pct > 0 else "🔴"
+            return "🔴" if effective_change > 0 else "🟢"
+        return "🟢" if effective_change > 0 else "🔴"
 
     def _get_review_title(self, date: str) -> str:
         if self._get_review_language() == "en":
@@ -582,7 +585,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        today = datetime.now().strftime('%Y-%m-%d')
+        today = get_market_report_date(self.region).strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
@@ -782,6 +785,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             
             # 根据 region 设置搜索上下文名称，避免美股搜索被解读为 A 股语境
             market_name = market_names.get(self.region, "大盘")
+            seen_news_keys: set[str] = set()
             for query in search_queries:
                 response = self.search_service.search_stock_news(
                     stock_code="market",
@@ -790,11 +794,21 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     focus_keywords=query.split()
                 )
                 if response and response.results:
-                    all_news.extend(response.results)
+                    added = 0
+                    for item in response.results:
+                        url = str(getattr(item, "url", "") or "").strip()
+                        title = str(getattr(item, "title", "") or "").strip()
+                        dedupe_key = url or title
+                        if dedupe_key and dedupe_key in seen_news_keys:
+                            continue
+                        if dedupe_key:
+                            seen_news_keys.add(dedupe_key)
+                        all_news.append(item)
+                        added += 1
                     logger.info(
                         "[大盘] %s action=search_market_news status=query_success count=%d",
                         self._log_context(),
-                        len(response.results),
+                        added,
                     )
             
             logger.info(
@@ -1403,7 +1417,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "|------|------|--------|------|------|------|------|-----------|",
             ]
         for idx in overview.indices:
-            arrow = self._get_index_change_arrow(idx.change_pct)
+            arrow = self._get_index_change_arrow(idx.change_pct, code=idx.code)
             amount_raw = idx.amount or 0.0
             amount_str = self._format_turnover_value(amount_raw)
             display_name = (

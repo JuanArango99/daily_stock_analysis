@@ -2241,6 +2241,214 @@ class SearXNGSearchProvider(BaseSearchProvider):
         )
 
 
+class YFinanceNewsProvider(BaseSearchProvider):
+    """
+    Yahoo Finance 免 Key 新闻检索（通过 yfinance Ticker.news 获取标的与指数新闻）
+
+    设计定位：
+    - 默认关闭（需显式设置 YFINANCE_NEWS_ENABLED=true 启用），避免影响未启用配置与离线测试契约
+    - 优先级位于所有显式配置的搜索引擎之后，作为无 API Key 场景下的免费兜底新闻源
+    - 特别适合美股个股、ETF 及美股大盘复盘（如 AAPL / NVDA / VOO / QQQ / ^GSPC / ^IXIC）
+    """
+
+    _HTML_TAG_RE = re.compile(r"<[^>]+>")
+    _US_CLASS_SHARE_RE = re.compile(r"^[A-Z]{1,5}\.[A-Z]$")
+
+    def __init__(self, enabled: bool = False):
+        super().__init__(api_keys=[], name="YahooFinance")
+        self._enabled = bool(enabled)
+
+    @property
+    def is_available(self) -> bool:
+        return self._enabled
+
+    @classmethod
+    def _strip_html(cls, text: Any) -> str:
+        raw = str(text or "")
+        if not raw:
+            return ""
+        cleaned = cls._HTML_TAG_RE.sub(" ", raw)
+        return " ".join(cleaned.split())
+
+    @classmethod
+    def _resolve_symbols(
+        cls,
+        *,
+        stock_code: Optional[str] = None,
+        stock_name: Optional[str] = None,
+        query: str = "",
+    ) -> List[str]:
+        code = str(stock_code or "").strip()
+        context = f"{stock_name or ''} {query or ''}".lower()
+
+        if code.lower() == "market":
+            if any(k in context for k in ("us market", "us stock", "美股", "s&p", "nasdaq", "dow", "wall street")):
+                return ["^GSPC", "^IXIC", "^DJI"]
+            if any(k in context for k in ("hk market", "hong kong", "港股", "hsi", "恒生")):
+                return ["^HSI"]
+            if any(k in context for k in ("japan", "nikkei", "topix", "日本", "日经")):
+                return ["^N225"]
+            if any(k in context for k in ("korea", "kospi", "kosdaq", "韩国")):
+                return ["^KS11"]
+            if any(k in context for k in ("a-share", "a股", "大盘", "上证", "沪深")):
+                return ["000001.SS"]
+            return ["^GSPC"]
+
+        if not code:
+            return []
+
+        upper = code.upper()
+        if upper.endswith(".US"):
+            upper = upper[:-3]
+
+        if upper.startswith("HK") and upper[2:].isdigit():
+            return [f"{int(upper[2:]):04d}.HK"]
+        if upper.endswith(".HK") and upper[:-3].isdigit():
+            return [f"{int(upper[:-3]):04d}.HK"]
+        if upper.isdigit() and len(upper) == 5:
+            return [f"{int(upper):04d}.HK"]
+        if upper.isdigit() and len(upper) == 6:
+            suffix = ".SS" if upper.startswith(("5", "6", "9")) else ".SZ"
+            return [f"{upper}{suffix}"]
+        if cls._US_CLASS_SHARE_RE.match(upper):
+            return [upper.replace(".", "-")]
+        return [upper]
+
+    @classmethod
+    def _parse_news_item(cls, item: Any) -> Optional[SearchResult]:
+        if not isinstance(item, dict):
+            return None
+
+        content = item.get("content") if isinstance(item.get("content"), dict) else None
+        if content is not None:
+            title = cls._strip_html(content.get("title"))
+            snippet = cls._strip_html(content.get("summary") or content.get("description"))
+            url_obj = content.get("canonicalUrl") or content.get("clickThroughUrl") or {}
+            url = str(url_obj.get("url") or "").strip() if isinstance(url_obj, dict) else ""
+            provider_obj = content.get("provider") or {}
+            source = (
+                str(provider_obj.get("displayName") or "").strip()
+                if isinstance(provider_obj, dict)
+                else ""
+            ) or "Yahoo Finance"
+            published_raw = content.get("pubDate") or content.get("displayTime")
+        else:
+            title = cls._strip_html(item.get("title"))
+            snippet = cls._strip_html(item.get("summary") or item.get("description"))
+            url = str(item.get("link") or item.get("url") or "").strip()
+            source = str(item.get("publisher") or "").strip() or "Yahoo Finance"
+            published_raw = item.get("providerPublishTime")
+
+        if not title:
+            return None
+        if not snippet:
+            snippet = title
+
+        published_date: Optional[str] = None
+        if isinstance(published_raw, (int, float)) and published_raw > 0:
+            published_date = datetime.fromtimestamp(published_raw, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        elif isinstance(published_raw, str) and published_raw.strip():
+            raw_str = published_raw.strip()
+            try:
+                dt = datetime.fromisoformat(raw_str.replace("Z", "+00:00"))
+                published_date = dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                published_date = raw_str
+
+        return SearchResult(
+            title=title,
+            snippet=snippet[:500],
+            url=url,
+            source=source,
+            published_date=published_date,
+        )
+
+    @staticmethod
+    def _fetch_ticker_news(symbol: str) -> List[Any]:
+        import yfinance as yf
+
+        ticker = yf.Ticker(symbol)
+        raw = getattr(ticker, "news", None)
+        return list(raw) if isinstance(raw, list) else []
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        return self.search(query, max_results=max_results, days=days)
+
+    def search(
+        self,
+        query: str,
+        max_results: int = 5,
+        days: int = 7,
+        stock_code: Optional[str] = None,
+        stock_name: Optional[str] = None,
+    ) -> SearchResponse:
+        if not self._enabled:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="YahooFinance 新闻源未启用",
+            )
+
+        symbols = self._resolve_symbols(stock_code=stock_code, stock_name=stock_name, query=query)
+        if not symbols:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="YahooFinance 缺少可映射的标的或指数代码",
+            )
+
+        start_time = time.time()
+        results: List[SearchResult] = []
+        seen_keys: set[str] = set()
+        errors: List[str] = []
+
+        for sym in symbols:
+            try:
+                raw_items = self._fetch_ticker_news(sym)
+            except Exception as exc:
+                errors.append(f"{sym}: {exc}")
+                logger.warning("[%s] 获取 %s 新闻失败: %s", self.name, sym, exc)
+                continue
+
+            for item in raw_items:
+                parsed = self._parse_news_item(item)
+                if not parsed:
+                    continue
+                dedupe_key = parsed.url or f"{parsed.title}|{parsed.published_date or ''}"
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                results.append(parsed)
+                if len(results) >= max_results:
+                    break
+            if len(results) >= max_results:
+                break
+
+        elapsed = time.time() - start_time
+        response = SearchResponse(
+            query=query,
+            results=results,
+            provider=self.name,
+            success=bool(results),
+            error_message=None if results else ("; ".join(errors[:2]) if errors else "YahooFinance 未返回可用新闻"),
+            search_time=elapsed,
+        )
+        if response.success:
+            response.mark_retrieved()
+            logger.info(
+                "[%s] 获取 %s 新闻成功，返回 %s 条结果，耗时 %.2fs",
+                self.name,
+                ",".join(symbols),
+                len(results),
+                elapsed,
+            )
+        return response
+
+
 class SearchService:
     """
     搜索服务
@@ -2412,6 +2620,7 @@ class SearchService:
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = False,
         searxng_timeout_seconds: Optional[int] = None,
+        yfinance_news_enabled: bool = False,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
     ):
@@ -2427,6 +2636,7 @@ class SearchService:
             minimax_keys: MiniMax API Key 列表
             searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
+            yfinance_news_enabled: 是否启用 Yahoo Finance 免 Key 新闻源兜底
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
         """
@@ -2440,6 +2650,7 @@ class SearchService:
             "searxng_base_urls": list(searxng_base_urls or []),
             "searxng_public_instances_enabled": bool(searxng_public_instances_enabled),
             "searxng_timeout_seconds": searxng_timeout_seconds,
+            "yfinance_news_enabled": bool(yfinance_news_enabled),
             "news_max_age_days": int(news_max_age_days),
             "news_strategy_profile": news_strategy_profile,
         }
@@ -2504,6 +2715,12 @@ class SearchService:
                 logger.info("已配置 SearXNG 搜索，共 %s 个自建实例", len(searxng_base_urls))
             else:
                 logger.info("已启用 SearXNG 公共实例自动发现模式")
+
+        # 8. Yahoo Finance 新闻兜底（免 Key，需显式启用）
+        yfinance_provider = YFinanceNewsProvider(enabled=bool(yfinance_news_enabled))
+        if yfinance_provider.is_available:
+            self._providers.append(yfinance_provider)
+            logger.info("已启用 Yahoo Finance 新闻兜底源")
 
         if not self._providers:
             logger.warning("未配置任何搜索能力，新闻搜索功能将不可用")
@@ -4147,6 +4364,9 @@ class SearchService:
                             prefer_chinese=prefer_chinese,
                         )
                     )
+                elif isinstance(provider, YFinanceNewsProvider):
+                    search_kwargs["stock_code"] = stock_code
+                    search_kwargs["stock_name"] = stock_name
 
                 started_at = time.monotonic()
                 try:
@@ -4367,7 +4587,15 @@ class SearchService:
             if not provider.is_available:
                 continue
             
-            response = provider.search(query, max_results=5)
+            if isinstance(provider, YFinanceNewsProvider):
+                response = provider.search(
+                    query,
+                    max_results=5,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                )
+            else:
+                response = provider.search(query, max_results=5)
             
             if response.success:
                 self._put_cache(cache_key, response)
@@ -4780,7 +5008,15 @@ class SearchService:
                     continue
                 
                 try:
-                    response = provider.search(query, max_results=3)
+                    if isinstance(provider, YFinanceNewsProvider):
+                        response = provider.search(
+                            query,
+                            max_results=3,
+                            stock_code=stock_code,
+                            stock_name=stock_name,
+                        )
+                    else:
+                        response = provider.search(query, max_results=3)
                     
                     if response.success and response.results:
                         # 去重并添加结果
@@ -4925,6 +5161,7 @@ def get_search_service() -> SearchService:
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
+                    yfinance_news_enabled=getattr(config, "yfinance_news_enabled", False),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
                 )

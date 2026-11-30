@@ -15,8 +15,10 @@ from src.config import Config
 from src.formatters import (
     MIN_MAX_WORDS,
     chunk_content_by_max_words,
+    format_discord_markdown,
     strip_hidden_markdown_metadata,
 )
+from src.report_language import normalize_report_language
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,9 @@ class DiscordSender:
             getattr(config, 'discord_max_words', DISCORD_MAX_CONTENT_LENGTH)
         )
         self._webhook_verify_ssl = getattr(config, 'webhook_verify_ssl', True)
+        self._report_language = normalize_report_language(
+            getattr(config, 'report_language', 'zh')
+        )
 
     @staticmethod
     def _normalize_max_words(value) -> int:
@@ -76,8 +81,9 @@ class DiscordSender:
             logger.warning("Discord 消息内容为空，跳过推送")
             return False
 
+        formatted_content = format_discord_markdown(sanitized_content)
         # 分割内容，避免单条消息超过 Discord 限制
-        chunks = self._split_discord_content(sanitized_content)
+        chunks = self._split_discord_content(formatted_content)
 
         # 优先使用 Webhook（配置简单，权限低）
         if self._discord_config['webhook_url']:
@@ -160,9 +166,16 @@ class DiscordSender:
         Returns:
             是否发送成功
         """
+        webhook_username = (
+            'Stock Analyzer'
+            if self._report_language == 'en'
+            else '주식 분석 봇'
+            if self._report_language == 'ko'
+            else 'A股分析机器人'
+        )
         payload = {
             'content': content,
-            'username': 'A股分析机器人',
+            'username': webhook_username,
             'avatar_url': 'https://picsum.photos/200'
         }
 

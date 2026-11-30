@@ -915,7 +915,9 @@ class NotificationService(
             Markdown 格式的日报内容
         """
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            from src.services.report_renderer import resolve_default_report_date
+
+            report_date = resolve_default_report_date(results)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -1302,7 +1304,9 @@ class NotificationService(
                 return out
 
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            from src.services.report_renderer import resolve_default_report_date
+
+            report_date = resolve_default_report_date(results)
 
         # 按评分排序（高分在前）
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
@@ -1636,19 +1640,20 @@ class NotificationService(
         config = get_config()
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
+        from src.services.report_renderer import resolve_default_report_date
+
+        report_date = resolve_default_report_date(results)
         if getattr(config, 'report_renderer_enabled', False) and results:
             from src.services.report_renderer import render
             out = render(
                 platform='wechat',
                 results=results,
-                report_date=datetime.now().strftime('%Y-%m-%d'),
+                report_date=report_date,
                 summary_only=self._report_summary_only,
                 extra_context={"report_language": report_language},
             )
             if out:
                 return out
-
-        report_date = datetime.now().strftime('%Y-%m-%d')
 
         # 按评分排序
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
@@ -1907,7 +1912,9 @@ class NotificationService(
             Brief markdown content.
         """
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            from src.services.report_renderer import resolve_default_report_date
+
+            report_date = resolve_default_report_date(results)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
         config = get_config()
@@ -1922,6 +1929,12 @@ class NotificationService(
             )
             if out:
                 return out
+        from src.services.report_renderer import (
+            build_brief_action_lines,
+            format_brief_price_badge,
+            format_brief_summary_text,
+        )
+
         # Fallback: brief summary from dashboard report
         if not results:
             return f"# {report_date} {labels['brief_title']}\n\n{labels['no_results']}"
@@ -1938,18 +1951,25 @@ class NotificationService(
             name = self._get_display_name(r, report_language)
             dash = r.dashboard or {}
             core = dash.get('core_conclusion', {}) or {}
-            one = (core.get('one_sentence') or r.analysis_summary or '')[:60]
-            lines.append(
+            one_raw = core.get('one_sentence') or r.analysis_summary or ''
+            one = format_brief_summary_text(one_raw, report_language)
+            price_badge = format_brief_price_badge(r)
+            header = (
                 f"**{name}({r.code})** {emoji} "
                 f"{signal_text} | "
-                f"{labels['score_label']} {r.sentiment_score} | {one}"
+                f"{labels['score_label']} {r.sentiment_score}"
             )
+            if price_badge:
+                header = f"{header} | {price_badge}"
+            lines.append(header)
+            if one:
+                lines.append(one)
+            lines.extend(build_brief_action_lines(r, labels, report_language))
             news_disclosure = self._empty_news_disclosure(r, report_language)
             if news_disclosure:
                 lines.append(news_disclosure)
-            if self._append_data_sources_line(lines, r, labels):
-                lines.append("")
-        lines.append("")
+            self._append_data_sources_line(lines, r, labels)
+            lines.append("")
         lines.append(f"*{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
         models = self._collect_models_used(results)
         if models:

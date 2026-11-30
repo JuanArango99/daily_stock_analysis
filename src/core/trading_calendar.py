@@ -284,6 +284,35 @@ def get_effective_trading_date(
         return fallback_date
 
 
+def get_market_report_date(
+    market: Optional[str], current_time: Optional[datetime] = None
+) -> date:
+    """
+    Resolve the trading-session date to display in reports for a market.
+
+    Rules:
+    - Trading day in the market's local timezone (including delayed UTC runs that
+      cross midnight UTC while still on the same trading date locally): returns
+      the market-local natural date.
+    - Non-trading day / weekend / holiday in the market's local timezone (e.g., a
+      delayed post-market cron that rolls past midnight local time into Saturday):
+      falls back to the previous completed trading session.
+    - Unknown market or calendar unavailable: fail-open to market-local date.
+    """
+    market_now = get_market_now(market, current_time=current_time)
+    local_date = market_now.date()
+
+    if not _XCALS_AVAILABLE or market not in MARKET_EXCHANGE:
+        return local_date
+
+    try:
+        if not is_market_open(market, local_date):
+            return get_effective_trading_date(market, current_time=current_time)
+    except Exception as e:
+        logger.warning("trading_calendar.get_market_report_date fail-open: %s", e)
+    return local_date
+
+
 def resolve_historical_daily_bar_date(
     market: Optional[str],
     target_date: date,

@@ -826,6 +826,16 @@ def _market_review_report_text(review_result: Any) -> str:
     return review_result if isinstance(review_result, str) else ""
 
 
+def _get_report_section_headings(config: Any) -> Tuple[str, str]:
+    """Return localized (market_review_heading, stock_dashboard_heading)."""
+    lang = str(getattr(config, "report_language", "zh") or "zh").strip().lower()
+    if lang == "en":
+        return "# 📈 Market Review", "# 🚀 Stock Decision Dashboard"
+    if lang == "ko":
+        return "# 📈 시황 리뷰", "# 🚀 종목 의사결정 대시보드"
+    return "# 📈 大盘复盘", "# 🚀 个股决策仪表盘"
+
+
 def _save_reused_market_review_report(
     notifier: Any,
     market_report: str,
@@ -837,15 +847,25 @@ def _save_reused_market_review_report(
     body = str(market_report or "").strip()
     if not body:
         return
+    lang = str(getattr(config, "report_language", "zh") or "zh").strip().lower()
     title = (
         "# 🎯 Market Review"
-        if str(getattr(config, "report_language", "zh")).strip().lower() == "en"
+        if lang == "en"
+        else "# 🎯 시황 리뷰"
+        if lang == "ko"
         else "# 🎯 大盘复盘"
     )
-    if not any(body.startswith(item) for item in ("# 🎯 大盘复盘", "# 🎯 Market Review")):
+    if not any(body.startswith(item) for item in ("# 🎯 大盘复盘", "# 🎯 Market Review", "# 🎯 시황 리뷰")):
         body = f"{title}\n\n{body}"
     try:
-        date_str = datetime.now().strftime('%Y%m%d')
+        from src.core.trading_calendar import get_market_report_date
+
+        normalized_region = str(region or "").strip().lower()
+        date_str = (
+            get_market_report_date(normalized_region).strftime('%Y%m%d')
+            if normalized_region in ("cn", "us", "hk", "jp", "kr")
+            else datetime.now().strftime('%Y%m%d')
+        )
         report_filename = f"market_review_{date_str}.md"
         filepath = notifier.save_report_to_file(body, report_filename)
         logger.info(
@@ -1190,8 +1210,9 @@ def run_full_analysis(
                     and not args.no_notify
                     and pipeline.notifier.is_available()
                 ):
+                    market_heading, _ = _get_report_section_headings(config)
                     if pipeline.notifier.send(
-                        f"# 📈 大盘复盘\n\n{market_report}",
+                        f"{market_heading}\n\n{market_report}",
                         email_send_to_all=True,
                         route_type="report",
                     ):
@@ -1274,15 +1295,16 @@ def run_full_analysis(
 
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
+            market_heading, dashboard_heading = _get_report_section_headings(config)
             parts = []
             if market_report:
-                parts.append(f"# 📈 大盘复盘\n\n{market_report}")
+                parts.append(f"{market_heading}\n\n{market_report}")
             if results:
                 dashboard_content = pipeline.notifier.generate_aggregate_report(
                     results,
                     getattr(config, 'report_type', 'simple'),
                 )
-                parts.append(f"# 🚀 个股决策仪表盘\n\n{dashboard_content}")
+                parts.append(f"{dashboard_heading}\n\n{dashboard_content}")
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
@@ -1317,11 +1339,12 @@ def run_full_analysis(
                 doc_title = f"{now.strftime('%Y-%m-%d %H:%M')} 大盘复盘"
 
                 # 2. 准备内容 (拼接个股分析和大盘复盘)
+                market_heading, dashboard_heading = _get_report_section_headings(config)
                 full_content = ""
 
                 # 添加大盘复盘内容（如果有）
                 if market_report:
-                    full_content += f"# 📈 大盘复盘\n\n{market_report}\n\n---\n\n"
+                    full_content += f"{market_heading}\n\n{market_report}\n\n---\n\n"
 
                 # 添加个股决策仪表盘（使用 NotificationService 生成，按 report_type 分支）
                 if results:
@@ -1329,7 +1352,7 @@ def run_full_analysis(
                         results,
                         getattr(config, 'report_type', 'simple'),
                     )
-                    full_content += f"# 🚀 个股决策仪表盘\n\n{dashboard_content}"
+                    full_content += f"{dashboard_heading}\n\n{dashboard_content}"
 
                 # 3. 创建文档
                 doc_url = feishu_doc.create_daily_doc(doc_title, full_content)

@@ -929,6 +929,100 @@ def format_slack_mrkdwn(content: str) -> str:
     ).strip()
 
 
+def _flush_discord_table_rows(buffer: List[str], output: List[str], *, bullet: str = "•") -> None:
+    """Convert Markdown pipe tables to compact, Discord-readable bullet rows."""
+    if not buffer:
+        return
+
+    rows = []
+    for raw in buffer:
+        if _is_markdown_table_separator(raw):
+            continue
+        parsed = _parse_markdown_table_row(raw)
+        if parsed:
+            rows.append(parsed)
+
+    if not rows:
+        return
+
+    header = rows[0]
+    data_rows = rows[1:] if len(rows) > 1 else []
+    use_ascii_sep = all(cell.isascii() for cell in header)
+    sep = ": " if use_ascii_sep else "："
+
+    for row in data_rows:
+        if len(row) < len(header):
+            row = row + [""] * (len(header) - len(row))
+        if len(header) == 2 and len(row) >= 2:
+            key = _strip_inline_markdown(row[0])
+            value = _strip_inline_markdown(row[1])
+            if not key and not value:
+                continue
+            if value.upper() in ("", "N/A", "--", "-"):
+                continue
+            output.append(f"{bullet} **{key}**{sep}{value}" if key else f"{bullet} {value}")
+            continue
+
+        lead = _strip_inline_markdown(row[0]) if row else ""
+        pairs = []
+        for idx in range(1, len(row)):
+            key = _strip_inline_markdown(header[idx]) if idx < len(header) else f"Col {idx + 1}"
+            val = _strip_inline_markdown(row[idx])
+            if not val or val.upper() == "N/A":
+                continue
+            pairs.append(f"{key}{sep}{val}")
+        if lead and pairs:
+            output.append(f"{bullet} **{lead}** — {' | '.join(pairs)}")
+        elif lead:
+            output.append(f"{bullet} **{lead}**")
+        elif pairs:
+            output.append(f"{bullet} {' | '.join(pairs)}")
+
+
+def _format_discord_markdown_unprotected(content: str) -> str:
+    """Convert unsupported pipe tables for Discord while preserving native Markdown."""
+    if "|" not in content:
+        return content
+
+    lines: List[str] = []
+    table_buffer: List[str] = []
+    converted = False
+
+    for raw_line in content.splitlines():
+        line = raw_line.rstrip()
+        if line.strip().startswith("|") and line.strip().endswith("|"):
+            table_buffer.append(line)
+            continue
+
+        if table_buffer:
+            if any(_is_markdown_table_separator(r) for r in table_buffer):
+                _flush_discord_table_rows(table_buffer, lines, bullet="•")
+                converted = True
+            else:
+                lines.extend(table_buffer)
+            table_buffer = []
+
+        lines.append(line)
+
+    if table_buffer:
+        if any(_is_markdown_table_separator(r) for r in table_buffer):
+            _flush_discord_table_rows(table_buffer, lines, bullet="•")
+            converted = True
+        else:
+            lines.extend(table_buffer)
+
+    return "\n".join(lines).strip() if converted else content
+
+
+def format_discord_markdown(content: str) -> str:
+    """Format Markdown for Discord (converts pipe tables outside fenced code blocks)."""
+
+    return _transform_outside_fenced_code_blocks(
+        content,
+        _format_discord_markdown_unprotected,
+    ).strip()
+
+
 def _chunk_by_separators(content: str) -> tuple[list[str], str]:
     """
     通过分割线等特殊字符将消息内容分割为多个区块

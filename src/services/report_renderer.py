@@ -10,11 +10,14 @@ Any expensive data preparation should be injected by the caller via extra_contex
 """
 
 import logging
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.analyzer import AnalysisResult
 from src.config import get_config
+from src.core.trading_calendar import get_market_for_stock, get_market_report_date
 from src.market_phase_summary import format_public_market_status_line, format_public_phase_pack_excerpt
 from src.report_language import (
     get_localized_stock_name,
@@ -73,8 +76,165 @@ def _clean_sniper_value(val: Any) -> str:
     ]
     for prefix in prefixes:
         if s.startswith(prefix):
-            return s[len(prefix):]
+            return s[len(prefix):].strip()
     return s
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EMPTY_DISPLAY_VALUES = {"", "n/a", "na", "none", "null", "-", "--", "未知", "暂无"}
+
+
+def _is_meaningful_display_value(val: Any) -> bool:
+    if val is None:
+        return False
+    return str(val).strip().lower() not in _EMPTY_DISPLAY_VALUES
+
+
+def resolve_default_report_date(results: Optional[List[AnalysisResult]] = None) -> str:
+    """Resolve the most accurate trading-session date for aggregate reports.
+
+    Priority:
+    1. Latest valid YYYY-MM-DD bar date carried in ``result.market_snapshot['date']``.
+    2. Market session date via ``get_market_report_date(market)`` when results map
+       to a single market (prevents delayed UTC crons from stamping Saturday on
+       Friday's US market session).
+    3. Local system date fallback.
+    """
+    snapshot_dates: List[str] = []
+    markets: set[str] = set()
+
+    for result in results or []:
+        snapshot = getattr(result, "market_snapshot", None)
+        if isinstance(snapshot, dict):
+            raw_date = str(snapshot.get("date") or "").strip()
+            if _ISO_DATE_RE.match(raw_date):
+                snapshot_dates.append(raw_date)
+
+        phase_summary = getattr(result, "market_phase_summary", None)
+        market = None
+        if isinstance(phase_summary, dict):
+            raw_market = str(phase_summary.get("market") or "").strip().lower()
+            if raw_market in ("cn", "hk", "us", "jp", "kr"):
+                market = raw_market
+        if not market:
+            code = getattr(result, "code", None)
+            if code:
+                market = get_market_for_stock(str(code))
+        if market:
+            markets.add(market)
+
+    if snapshot_dates:
+        return max(snapshot_dates)
+    if len(markets) == 1:
+        return get_market_report_date(next(iter(markets))).strftime("%Y-%m-%d")
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _truncate_cleanly(text: Any, max_len: int) -> str:
+    """Collapse whitespace and truncate at a word/punctuation boundary if needed."""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned or len(cleaned) <= max_len:
+        return cleaned
+
+    cutoff = max(1, max_len - 3)
+    window = cleaned[:cutoff]
+    min_boundary = int(cutoff * 0.6)
+    for sep in (" ", "，", "。", "；", ",", ";", "."):
+        pos = window.rfind(sep)
+        if pos >= min_boundary:
+            candidate = window[:pos].rstrip(" ,;，；、-")
+            if candidate:
+                return f"{candidate}..."
+    return f"{window.rstrip()}..."
+
+
+def format_brief_summary_text(text: Any, report_language: str = "zh") -> str:
+    """Format a brief report one-line decision without mid-word truncation."""
+    normalized = normalize_report_language(report_language)
+    max_len = 240 if normalized == "en" else 140
+    return _truncate_cleanly(text, max_len)
+
+
+def format_brief_price_badge(result: AnalysisResult) -> str:
+    """Format compact price + % change badge from ``result.market_snapshot``."""
+    snapshot = getattr(result, "market_snapshot", None)
+    if not isinstance(snapshot, dict) or not snapshot:
+        return ""
+
+    price = snapshot.get("price")
+    if not _is_meaningful_display_value(price):
+        price = snapshot.get("close")
+    if not _is_meaningful_display_value(price):
+        return ""
+
+    price_str = str(price).strip()
+    pct_chg = snapshot.get("pct_chg")
+    if _is_meaningful_display_value(pct_chg):
+        return f"{price_str} ({str(pct_chg).strip()})"
+    return price_str
+
+
+def build_brief_action_lines(
+    result: AnalysisResult,
+    labels: Dict[str, str],
+    report_language: str = "zh",
+) -> List[str]:
+    """Extract compact, actionable investor lines (levels, advice, top risk) for brief reports."""
+    dashboard = getattr(result, "dashboard", None)
+    if not isinstance(dashboard, dict) or not dashboard:
+        return []
+
+    normalized = normalize_report_language(report_language)
+    detail_cap = 180 if normalized == "en" else 100
+    colon = ": " if normalized == "en" else "："
+    lines: List[str] = []
+
+    battle = dashboard.get("battle_plan") if isinstance(dashboard.get("battle_plan"), dict) else {}
+    sniper = battle.get("sniper_points") if isinstance(battle.get("sniper_points"), dict) else {}
+    position_strategy = (
+        battle.get("position_strategy")
+        if isinstance(battle.get("position_strategy"), dict)
+        else {}
+    )
+
+    level_parts: List[str] = []
+    for key, emoji, label_key in (
+        ("ideal_buy", "🎯", "ideal_buy_label"),
+        ("stop_loss", "🛑", "stop_loss_label"),
+        ("take_profit", "🎊", "take_profit_label"),
+    ):
+        raw_val = sniper.get(key)
+        if _is_meaningful_display_value(raw_val):
+            cleaned_val = _truncate_cleanly(_clean_sniper_value(raw_val), 60)
+            if _is_meaningful_display_value(cleaned_val):
+                level_parts.append(f"{emoji} {labels[label_key]}{colon}{cleaned_val}")
+
+    suggested_pos = position_strategy.get("suggested_position")
+    if _is_meaningful_display_value(suggested_pos):
+        level_parts.append(
+            f"💰 {labels['suggested_position_label']}{colon}{_truncate_cleanly(suggested_pos, 32)}"
+        )
+
+    if level_parts:
+        lines.append(" | ".join(level_parts))
+
+    core = dashboard.get("core_conclusion") if isinstance(dashboard.get("core_conclusion"), dict) else {}
+    pos_advice = core.get("position_advice") if isinstance(core.get("position_advice"), dict) else {}
+    no_pos = pos_advice.get("no_position")
+    has_pos = pos_advice.get("has_position")
+    if _is_meaningful_display_value(no_pos):
+        lines.append(f"🆕 {labels['no_position_label']}{colon}{_truncate_cleanly(no_pos, detail_cap)}")
+    if _is_meaningful_display_value(has_pos):
+        lines.append(f"💼 {labels['has_position_label']}{colon}{_truncate_cleanly(has_pos, detail_cap)}")
+
+    intel = dashboard.get("intelligence") if isinstance(dashboard.get("intelligence"), dict) else {}
+    risks = intel.get("risk_alerts") if isinstance(intel.get("risk_alerts"), list) else []
+    for risk in risks:
+        if _is_meaningful_display_value(risk):
+            lines.append(f"🚨 {labels['risk_alerts_label']}{colon}{_truncate_cleanly(risk, detail_cap)}")
+            break
+
+    return lines
 
 
 def _resolve_templates_dir() -> Path:
@@ -119,7 +279,7 @@ def render(
         return None
 
     if report_date is None:
-        report_date = datetime.now().strftime("%Y-%m-%d")
+        report_date = resolve_default_report_date(results)
 
     templates_dir = _resolve_templates_dir()
     template_name = f"report_{platform}.j2"
@@ -170,6 +330,14 @@ def render(
             "stock_name": _escape_md(rn),
             "localized_operation_advice": display_advice,
             "localized_trend_prediction": localize_trend_prediction(r.trend_prediction, report_language),
+            "brief_price_badge": format_brief_price_badge(r),
+            "brief_summary": format_brief_summary_text(
+                (r.dashboard or {}).get("core_conclusion", {}).get("one_sentence")
+                if isinstance(r.dashboard, dict) and isinstance(r.dashboard.get("core_conclusion"), dict)
+                else r.analysis_summary,
+                report_language,
+            ) or format_brief_summary_text(r.analysis_summary, report_language),
+            "brief_action_lines": build_brief_action_lines(r, labels, report_language),
         })
 
     display_buckets = [
