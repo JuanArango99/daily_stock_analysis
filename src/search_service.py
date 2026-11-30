@@ -3121,13 +3121,17 @@ class SearchService:
                 cls._append_unique(terms, cleaned)
         else:
             cleaned = re.sub(
-                r"\b(incorporated|inc|corporation|corp|company|co|plc|ltd|limited|holdings?)\.?$",
+                r"(?:[,\s]+(?:and|&))?[,\s]+\b(incorporated|inc|corporation|corp|company|co|plc|ltd|limited|holdings?)\.?$",
                 "",
                 without_market_suffix,
                 flags=re.IGNORECASE,
-            ).strip()
+            ).strip(" ,")
             if len(cleaned) >= 3:
                 cls._append_unique(terms, cleaned)
+            if cleaned.lower().endswith(".com"):
+                brand = cleaned[:-4].strip(" ,")
+                if len(brand) >= 3:
+                    cls._append_unique(terms, brand)
 
         return terms
 
@@ -4768,15 +4772,75 @@ class SearchService:
             provider_max_results,
         )
         
-        # 轮流使用不同的搜索引擎
+        # 轮流使用不同的搜索引擎；YahooFinance 作为免 Key 兜底源仅用于 latest_news，
+        # 避免在仅有 YahooFinance 时对同一标的重复拉取 5 次相同新闻流，也不抢占主引擎轮询配额。
         provider_index = 0
-        
+        all_available_providers = [p for p in self._providers if p.is_available]
+        primary_providers = [
+            p for p in all_available_providers if not isinstance(p, YFinanceNewsProvider)
+        ]
+        yf_fallback_provider = next(
+            (p for p in all_available_providers if isinstance(p, YFinanceNewsProvider)),
+            None,
+        )
+
+        if not primary_providers and yf_fallback_provider is not None:
+            latest_dim = search_dimensions[0]
+            yf_target = max(target_per_dimension, 5)
+            yf_request_size = max(provider_max_results, 10)
+            logger.info(
+                "[情报搜索] %s: 使用 %s 兜底，请求窗口: 近%s天",
+                latest_dim['desc'],
+                yf_fallback_provider.name,
+                search_days,
+            )
+            response = yf_fallback_provider.search(
+                latest_dim['query'],
+                max_results=yf_request_size,
+                days=search_days,
+                stock_code=stock_code,
+                stock_name=stock_name,
+            )
+            filtered_response = self._filter_news_response(
+                response,
+                search_days=search_days,
+                max_results=yf_request_size,
+                log_scope=f"{stock_code}:{yf_fallback_provider.name}:{latest_dim['name']}",
+            )
+            filtered_response = self._rank_news_response(
+                filtered_response,
+                stock_code=stock_code,
+                stock_name=stock_name,
+                prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
+                max_results=yf_request_size,
+                log_scope=f"{stock_code}:{yf_fallback_provider.name}:{latest_dim['name']}:rank",
+            )
+            filtered_response = self._filter_ranked_news_for_context(
+                filtered_response,
+                log_scope=f"{stock_code}:{yf_fallback_provider.name}:{latest_dim['name']}:admission",
+            )
+            filtered_response = self._limit_search_response(
+                filtered_response,
+                max_results=yf_target,
+            )
+            results[latest_dim['name']] = filtered_response
+            if response.success:
+                logger.info(
+                    "[情报搜索] %s: 原始=%s条, 过滤后=%s条",
+                    latest_dim['desc'],
+                    len(response.results),
+                    len(filtered_response.results),
+                )
+            else:
+                logger.warning(f"[情报搜索] {latest_dim['desc']}: 搜索失败 - {response.error_message}")
+            return results
+
         for dim in search_dimensions:
             if search_count >= max_searches:
                 break
             
             # 选择搜索引擎（轮流使用）
-            available_providers = [p for p in self._providers if p.is_available]
+            available_providers = [p for p in primary_providers if p.is_available]
             if not available_providers:
                 break
             
@@ -4845,6 +4909,44 @@ class SearchService:
                 filtered_response,
                 max_results=target_per_dimension,
             )
+            if (
+                dim['name'] == 'latest_news'
+                and (not filtered_response.success or not filtered_response.results)
+                and yf_fallback_provider is not None
+                and yf_fallback_provider.is_available
+            ):
+                yf_resp = yf_fallback_provider.search(
+                    dim['query'],
+                    max_results=max(provider_max_results, 10),
+                    days=search_days,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                )
+                yf_filtered = self._filter_news_response(
+                    yf_resp,
+                    search_days=search_days,
+                    max_results=max(provider_max_results, 10),
+                    log_scope=f"{stock_code}:{yf_fallback_provider.name}:{dim['name']}",
+                )
+                yf_filtered = self._rank_news_response(
+                    yf_filtered,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                    prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
+                    max_results=max(provider_max_results, 10),
+                    log_scope=f"{stock_code}:{yf_fallback_provider.name}:{dim['name']}:rank",
+                )
+                yf_filtered = self._filter_ranked_news_for_context(
+                    yf_filtered,
+                    log_scope=f"{stock_code}:{yf_fallback_provider.name}:{dim['name']}:admission",
+                )
+                yf_filtered = self._limit_search_response(
+                    yf_filtered,
+                    max_results=target_per_dimension,
+                )
+                if yf_filtered.success and yf_filtered.results:
+                    filtered_response = yf_filtered
+                    response = yf_resp
             results[dim['name']] = filtered_response
             search_count += 1
             

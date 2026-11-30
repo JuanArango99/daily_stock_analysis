@@ -11,7 +11,7 @@ import requests
 import yaml
 
 import main
-from src.analyzer import AnalysisResult
+from src.analyzer import AnalysisResult, stabilize_decision_with_structure
 from src.config import Config
 from src.core.trading_calendar import get_market_report_date
 from src.formatters import format_discord_markdown
@@ -121,6 +121,89 @@ class TestActionableBriefReport(unittest.TestCase):
         # Word right before ellipsis must be an intact word from the original text
         prefix_words = truncated[:-3].split()
         self.assertIn(prefix_words[-1].rstrip(",;."), long_text.split())
+
+    @mock.patch("src.notification.get_config")
+    def test_brief_report_strips_duplicate_llm_prefixes(self, mock_get_config):
+        mock_get_config.return_value = Config(
+            stock_list=[],
+            report_renderer_enabled=False,
+            report_language="en",
+        )
+        result = AnalysisResult(
+            code="VOO",
+            name="Vanguard S&P 500 ETF",
+            sentiment_score=55,
+            trend_prediction="Sideways",
+            operation_advice="Watch",
+            decision_type="hold",
+            report_language="en",
+            market_snapshot={"date": "2026-11-30", "price": "672.84", "pct_chg": "0.08%"},
+            dashboard={
+                "core_conclusion": {"one_sentence": "Wait for breakout above MA20."},
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "Ideal buy point: 665.22 (near MA5 support)",
+                        "stop_loss": "Stop-loss: 658.00 (break below MA10)",
+                        "take_profit": "Target price: 680.00",
+                    },
+                    "position_strategy": {"suggested_position": "Suggested position: 3/10"},
+                },
+                "intelligence": {
+                    "risk_alerts": [
+                        "Risk 1 (2026-11-30): Overhead MA20 resistance at 677.66.",
+                    ]
+                },
+            },
+        )
+        out = NotificationService().generate_brief_report([result])
+        self.assertIn("🎯 Ideal Entry: 665.22 (near MA5 support)", out)
+        self.assertNotIn("Ideal buy point:", out)
+        self.assertIn("🛑 Stop Loss: 658.00 (break below MA10)", out)
+        self.assertNotIn("Stop-loss:", out)
+        self.assertIn("🎊 Target: 680.00", out)
+        self.assertNotIn("Target price:", out)
+        self.assertIn("💰 Position Size: 3/10", out)
+        self.assertNotIn("Suggested position:", out)
+        self.assertIn("🚨 Risk Alerts: Overhead MA20 resistance at 677.66.", out)
+        self.assertNotIn("Risk 1 (2026-11-30):", out)
+
+
+class TestUSDecisionStabilityCapitalFlow(unittest.TestCase):
+    """US/offshore Buy signals must not be downgraded solely because CN capital flow is unsupported."""
+
+    def test_us_buy_signal_preserved_when_capital_flow_not_supported(self):
+        us_buy = AnalysisResult(
+            code="AAPL",
+            name="Apple Inc.",
+            sentiment_score=74,
+            trend_prediction="Bullish",
+            operation_advice="Buy",
+            decision_type="buy",
+            report_language="en",
+            current_price=354.0,
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "Bullish momentum above key moving averages with strong cash flow.",
+                },
+                "data_perspective": {
+                    "price_position": {
+                        "current_price": 354.0,
+                        "support_level": 346.0,
+                        "resistance_level": 365.0,
+                    }
+                },
+            },
+        )
+        stabilize_decision_with_structure(
+            us_buy,
+            SimpleNamespace(support_levels=[346.0], resistance_levels=[365.0]),
+            {"market": "us", "capital_flow": {"status": "not_supported", "data": {}}},
+        )
+        self.assertEqual(us_buy.decision_type, "buy")
+        self.assertEqual(us_buy.operation_advice, "Buy")
+        self.assertEqual(us_buy.sentiment_score, 74)
+        self.assertFalse(us_buy.dashboard["decision_stability"]["applied"])
+        self.assertIn("Bullish momentum", us_buy.dashboard["core_conclusion"]["one_sentence"])
 
 
 class TestMarketReportDate(unittest.TestCase):
@@ -307,6 +390,39 @@ class TestYFinanceNewsProvider(unittest.TestCase):
         svc = SearchService(tavily_keys=["tvly-test"], yfinance_news_enabled=True)
         self.assertEqual([p.name for p in svc._providers], ["Tavily", "YahooFinance"])
         self.assertTrue(svc._constructor_kwargs["yfinance_news_enabled"])
+
+    def test_search_comprehensive_intel_uses_yfinance_fallback_with_stock_code(self):
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fake_items = [
+            {
+                "content": {
+                    "title": "Apple expands AI partnership across global newsrooms",
+                    "summary": "Apple announced a new Siri AI deal with major publishers.",
+                    "pubDate": now_iso,
+                    "canonicalUrl": {"url": "https://finance.yahoo.com/news/aapl-ai-deal"},
+                    "provider": {"displayName": "Yahoo Finance"},
+                }
+            }
+        ]
+        svc = SearchService(yfinance_news_enabled=True, news_max_age_days=3)
+        with mock.patch.object(
+            YFinanceNewsProvider, "_fetch_ticker_news", return_value=fake_items
+        ) as fetch_mock:
+            intel = svc.search_comprehensive_intel("AAPL", "Apple Inc.", max_searches=5)
+
+        self.assertEqual(list(intel.keys()), ["latest_news"])
+        fetch_mock.assert_called_once_with("AAPL")
+        self.assertTrue(intel["latest_news"].success)
+        self.assertEqual(len(intel["latest_news"].results), 1)
+        self.assertIn("Apple expands AI partnership", intel["latest_news"].results[0].title)
+
+    def test_company_identity_terms_clean_us_legal_suffixes_and_dot_com(self):
+        self.assertIn("Amazon", SearchService._company_identity_terms("Amazon.com, Inc."))
+        self.assertIn("Amazon.com", SearchService._company_identity_terms("Amazon.com, Inc."))
+        self.assertNotIn("Amazon.com,", SearchService._company_identity_terms("Amazon.com, Inc."))
+        self.assertIn("Eli Lilly", SearchService._company_identity_terms("Eli Lilly and Company"))
+        self.assertNotIn("Eli Lilly and", SearchService._company_identity_terms("Eli Lilly and Company"))
+        self.assertIn("Meta Platforms", SearchService._company_identity_terms("Meta Platforms, Inc."))
 
     def test_market_analyzer_deduplicates_news_across_queries(self):
         dup = SearchResult(

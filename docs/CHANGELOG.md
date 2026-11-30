@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复多维度个股情报检索（`search_comprehensive_intel`）未将 `stock_code` 传给 `YFinanceNewsProvider` 导致个股仍报无新闻的问题，并修正英文公司名法定后缀清理（如 `Amazon.com, Inc.` → `Amazon`、`Eli Lilly and Company` → `Eli Lilly`）以避免直接新闻被误判为无关；修复海外市场（美/港/日/韩）因结构性不支持 A 股主力资金流（`capital_flow=not_supported`）而误将全部 `Buy` 信号强行降级为 `Watch`（≤59分）的问题；并清理简报中模型输出的重复前缀（如 `Ideal buy point:` / `Stop-loss:` / `Suggested position:` / `Risk 1:`）。
+
 - [改进] 增强 `brief` 决策简报与 Discord 展示：取消英文摘要 60 字符硬截断并改为词边界截断，补充最新价/涨跌幅、理想买点/止损/目标位/仓位建议、空仓与持仓操作建议及核心风险提示；Discord 发送前自动将不支持的 Markdown 管道表格转换为可读项目符号行并隐藏 `N/A` 列，同步修复英文/韩文模式下复盘标题与 Webhook 名称残留中文及 VIX 波动率涨跌色极性反转。
 
 - [新功能] 新增可选零 Key 的 Yahoo Finance 新闻兜底源（`YFINANCE_NEWS_ENABLED`，默认关闭，优先级位于所有显式搜索引擎之后），并在每日美股分析工作流中启用以补齐个股与美股大盘新闻面；同步按市场交易日历解析报告与复盘日期（避免 GitHub Actions 定时延迟跨 UTC 零点后在周六误标日期），并将定时调整至非拥堵分钟 `43 21 * * 1-5`、默认超时提高至 45 分钟。

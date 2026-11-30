@@ -60,6 +60,25 @@ def _escape_md(text: str) -> str:
     return text.replace("*", "\\*").replace("_", "\\_")
 
 
+_SNIPER_PREFIX_RE = re.compile(
+    r"^(?:理想买入点|次优买入点|止损位|目标位|"
+    r"ideal\s+(?:entry|buy(?:\s+point)?)|"
+    r"secondary\s+(?:entry|buy(?:\s+point)?)|"
+    r"stop[- ]?loss(?:\s+level)?|"
+    r"target(?:\s+price)?|"
+    r"take[- ]?profit(?:\s+target)?)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_POSITION_PREFIX_RE = re.compile(
+    r"^(?:仓位建议|建议仓位|suggested\s+position|position\s+size)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_RISK_PREFIX_RE = re.compile(
+    r"^(?:风险\s*\d+|risk\s*\d+)(?:\s*\([^)]*\))?\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
 def _clean_sniper_value(val: Any) -> str:
     """Format sniper point value for display (strip label prefixes)."""
     if val is None:
@@ -69,15 +88,7 @@ def _clean_sniper_value(val: Any) -> str:
     s = str(val).strip() if val else ""
     if not s or s == "N/A":
         return s or "N/A"
-    prefixes = [
-        "理想买入点：", "次优买入点：", "止损位：", "目标位：",
-        "理想买入点:", "次优买入点:", "止损位:", "目标位:",
-        "Ideal Entry:", "Secondary Entry:", "Stop Loss:", "Target:",
-    ]
-    for prefix in prefixes:
-        if s.startswith(prefix):
-            return s[len(prefix):].strip()
-    return s
+    return _SNIPER_PREFIX_RE.sub("", s).strip() or s
 
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -205,15 +216,17 @@ def build_brief_action_lines(
     ):
         raw_val = sniper.get(key)
         if _is_meaningful_display_value(raw_val):
-            cleaned_val = _truncate_cleanly(_clean_sniper_value(raw_val), 60)
+            cleaned_val = _truncate_cleanly(_clean_sniper_value(raw_val), 75)
             if _is_meaningful_display_value(cleaned_val):
                 level_parts.append(f"{emoji} {labels[label_key]}{colon}{cleaned_val}")
 
     suggested_pos = position_strategy.get("suggested_position")
     if _is_meaningful_display_value(suggested_pos):
-        level_parts.append(
-            f"💰 {labels['suggested_position_label']}{colon}{_truncate_cleanly(suggested_pos, 32)}"
-        )
+        cleaned_pos = _POSITION_PREFIX_RE.sub("", str(suggested_pos).strip()).strip()
+        if _is_meaningful_display_value(cleaned_pos):
+            level_parts.append(
+                f"💰 {labels['suggested_position_label']}{colon}{_truncate_cleanly(cleaned_pos, 32)}"
+            )
 
     if level_parts:
         lines.append(" | ".join(level_parts))
@@ -231,8 +244,10 @@ def build_brief_action_lines(
     risks = intel.get("risk_alerts") if isinstance(intel.get("risk_alerts"), list) else []
     for risk in risks:
         if _is_meaningful_display_value(risk):
-            lines.append(f"🚨 {labels['risk_alerts_label']}{colon}{_truncate_cleanly(risk, detail_cap)}")
-            break
+            cleaned_risk = _RISK_PREFIX_RE.sub("", str(risk).strip()).strip()
+            if _is_meaningful_display_value(cleaned_risk):
+                lines.append(f"🚨 {labels['risk_alerts_label']}{colon}{_truncate_cleanly(cleaned_risk, detail_cap)}")
+                break
 
     return lines
 

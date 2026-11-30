@@ -1107,7 +1107,18 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                if decision_type == "buy" or advice_decision_type == "buy":
+                from src.core.trading_calendar import get_market_for_stock
+
+                raw_market = str(fundamental_context.get("market") or "").strip().lower()
+                stock_market = raw_market or get_market_for_stock(str(getattr(result, "code", "") or ""))
+                flow_structurally_unsupported = (
+                    stock_market in {"us", "hk", "jp", "kr"}
+                    and "not_supported" in str(flow_reason or "").strip().lower()
+                )
+                if (
+                    (decision_type == "buy" or advice_decision_type == "buy")
+                    and not flow_structurally_unsupported
+                ):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
